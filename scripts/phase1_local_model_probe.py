@@ -17,9 +17,12 @@ MODEL_ID = "Qwen/Qwen2.5-Coder-0.5B-Instruct"
 MODEL_REVISION = "ea3f2471cf1b1f0db85067f1ef93848e38e88c25"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 PROMPT = (
-    "Return Python source code only, with no Markdown, comments, imports, "
-    "or explanation. Define one function named remainder_numbers with exactly two "
-    "parameters named left and right, which returns left % right."
+    "Output exactly two lines of Python source, without Markdown. "
+    "Line 1 defines remainder_numbers(left, right), without type annotations. "
+    "Line 2 is a single indented return statement for the modulo operator %. "
+    "The function body must contain exactly one return statement. "
+    "Do not add a docstring, assignment, if statement, exception handler, "
+    "zero-divisor check, comment or example. Python already raises ZeroDivisionError."
 )
 
 
@@ -69,7 +72,9 @@ def normalize_candidate(raw):
             or fn.returns is not None):
         raise ProbeBlocked("wrong function parameters")
     if len(fn.body) != 1 or type(fn.body[0]) is not ast.Return:
-        raise ProbeBlocked("unexpected generated statements")
+        # Structural diagnostics only; never echo untrusted generated source.
+        kinds = ",".join(type(stmt).__name__ for stmt in fn.body[:8])
+        raise ProbeBlocked(f"unexpected generated statements: count={len(fn.body)}; types={kinds}")
     value = fn.body[0].value
     if not (type(value) is ast.BinOp
             and type(value.op) is ({"add_numbers": ast.Add, "subtract_numbers": ast.Sub, "multiply_numbers": ast.Mult, "remainder_numbers": ast.Mod}[fn.name])
@@ -96,6 +101,8 @@ def run_probe(env, output_dir, inference):
     receipt = {
         "proof_scope": "LOCAL_MODEL_GENERATION_STATIC_CHECK_ONLY",
         "task_id": "phase1-remainder-20261201",
+        "recovery_revision": "R1B",
+        "prior_failed_actions_run_id": 46813738227,
         "repository": REPOSITORY,
         "head_sha": head,
         "actions_run_id": int(env["GITHUB_RUN_ID"]),

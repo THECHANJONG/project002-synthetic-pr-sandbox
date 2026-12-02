@@ -77,6 +77,17 @@ class ProbeTests(unittest.TestCase):
             self.assertFalse(receipt["pr_created"])
             self.assertEqual(receipt["autonomous_development_e2e"], "NOT_PROVEN")
 
+    def test_extra_statements_remain_rejected_with_structural_diagnostic(self):
+        snippets = [
+            ('def remainder_numbers(left, right):\n    "doc"\n    return left % right', "Expr,Return"),
+            ("def remainder_numbers(left, right):\n    if right == 0:\n        raise ZeroDivisionError\n    return left % right", "If,Return"),
+        ]
+        for snippet, kinds in snippets:
+            with self.subTest(kinds=kinds), self.assertRaisesRegex(
+                ProbeBlocked, f"count=2; types={kinds}"
+            ):
+                normalize_candidate(snippet)
+
     def test_current_task_identity_required(self):
         with TemporaryDirectory() as root:
             with self.assertRaises(ProbeBlocked):
