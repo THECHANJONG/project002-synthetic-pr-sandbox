@@ -20,7 +20,7 @@ GOOD_ENV = {
 
 
 def simulated_model(prompt):
-    return "def add_numbers(left, right):\n    return left + right\n", {
+    return "def remainder_numbers(left, right):\n    return left % right\n", {
         "model_revision": MODEL_REVISION,
         "model_loaded_and_generated": True,
         "generated_token_count": 20,
@@ -45,6 +45,9 @@ class ProbeTests(unittest.TestCase):
             "import os\ndef add_numbers(left,right):\n return left + right",
             "def add_numbers(left,right):\n import os\n return left + right",
             "def add_numbers(left,right):\n return left - right",
+            "def remainder_numbers(left,right):\n return left * right",
+            "def multiply_numbers(left,right):\n return left % right",
+            "def remainder_numbers(left: __import__('os'),right):\n return left % right",
             "def add_numbers(left,right):\n return __import__('os').system('id')",
             "def different(left,right):\n return left + right",
             "def add_numbers(left,right):\n return left + right\nprint('extra')",
@@ -73,6 +76,19 @@ class ProbeTests(unittest.TestCase):
             self.assertFalse(receipt["github_writes"])
             self.assertFalse(receipt["pr_created"])
             self.assertEqual(receipt["autonomous_development_e2e"], "NOT_PROVEN")
+
+    def test_current_task_identity_required(self):
+        with TemporaryDirectory() as root:
+            with self.assertRaises(ProbeBlocked):
+                run_probe(GOOD_ENV, Path(root) / "proof", lambda _: (
+                    "def multiply_numbers(left, right):\n    return left * right\n",
+                    {"model_revision": MODEL_REVISION, "model_loaded_and_generated": True,
+                     "generated_token_count": 20},
+                ))
+
+    def test_valid_remainder_code(self):
+        self.assertEqual(normalize_candidate("def remainder_numbers(left,right):\n return left % right"),
+                         "def remainder_numbers(left,right):\n return left % right\n")
 
     def test_missing_inference_evidence_rejected(self):
         with TemporaryDirectory() as root:

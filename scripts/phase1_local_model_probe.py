@@ -18,8 +18,8 @@ MODEL_REVISION = "ea3f2471cf1b1f0db85067f1ef93848e38e88c25"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 PROMPT = (
     "Return Python source code only, with no Markdown, comments, imports, "
-    "or explanation. Define one function named multiply_numbers with exactly two "
-    "parameters named left and right, which returns left * right."
+    "or explanation. Define one function named remainder_numbers with exactly two "
+    "parameters named left and right, which returns left % right."
 )
 
 
@@ -59,7 +59,7 @@ def normalize_candidate(raw):
     if len(tree.body) != 1 or type(tree.body[0]) is not ast.FunctionDef:
         raise ProbeBlocked("model must produce one function only")
     fn = tree.body[0]
-    if fn.name not in ("add_numbers", "subtract_numbers", "multiply_numbers") or fn.decorator_list or getattr(fn, "type_params", []):
+    if fn.name not in ("add_numbers", "subtract_numbers", "multiply_numbers", "remainder_numbers") or fn.decorator_list or getattr(fn, "type_params", []):
         raise ProbeBlocked("wrong function identity")
     args = fn.args
     if (len(args.args) != 2 or [a.arg for a in args.args] != ["left", "right"]
@@ -72,7 +72,7 @@ def normalize_candidate(raw):
         raise ProbeBlocked("unexpected generated statements")
     value = fn.body[0].value
     if not (type(value) is ast.BinOp
-            and type(value.op) is ({"add_numbers": ast.Add, "subtract_numbers": ast.Sub, "multiply_numbers": ast.Mult}[fn.name])
+            and type(value.op) is ({"add_numbers": ast.Add, "subtract_numbers": ast.Sub, "multiply_numbers": ast.Mult, "remainder_numbers": ast.Mod}[fn.name])
             and type(value.left) is ast.Name and value.left.id == "left"
             and type(value.right) is ast.Name and value.right.id == "right"):
         raise ProbeBlocked("wrong generated behavior")
@@ -91,9 +91,11 @@ def run_probe(env, output_dir, inference):
             or observed["generated_token_count"] <= 0):
         raise ProbeBlocked("actual inference not observed")
     code = normalize_candidate(generated)
+    if ast.parse(code).body[0].name != "remainder_numbers":
+        raise ProbeBlocked("wrong task identity")
     receipt = {
         "proof_scope": "LOCAL_MODEL_GENERATION_STATIC_CHECK_ONLY",
-        "task_id": "phase1-multiply-20261120",
+        "task_id": "phase1-remainder-20261201",
         "repository": REPOSITORY,
         "head_sha": head,
         "actions_run_id": int(env["GITHUB_RUN_ID"]),
@@ -137,7 +139,7 @@ def local_inference(prompt):
                                 pad_token_id=tokenizer.eos_token_id)
     tokens = output[0][inputs.shape[-1]:]
     generated = tokenizer.decode(tokens, skip_special_tokens=True)
-    if ast.parse(normalize_candidate(generated)).body[0].name != "multiply_numbers":
+    if ast.parse(normalize_candidate(generated)).body[0].name != "remainder_numbers":
         raise ProbeBlocked("wrong task identity")
     return generated, {
         "model_revision": MODEL_REVISION,
