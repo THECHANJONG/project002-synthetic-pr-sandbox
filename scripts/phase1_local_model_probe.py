@@ -19,15 +19,90 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 PROMPT = (
     "Output exactly two lines of Python source, without Markdown. "
     "Line 1 defines remainder_numbers(left, right), without type annotations. "
-    "Line 2 is a single indented return statement for the modulo operator %. "
+    "Line 2 returns the Python integer remainder of left divided by right. "
     "The function body must contain exactly one return statement. "
     "Do not add a docstring, assignment, if statement, exception handler, "
     "zero-divisor check, comment or example. Python already raises ZeroDivisionError."
 )
 
 
+MAX_NEW_TOKENS = 96
+GRAMMAR_OPERANDS = ("left", "right", "0", "1")
+GRAMMAR_OPERATORS = ("+", "-", "*", "/", "//", "%", "**")
+GRAMMAR_SCOPE = "bounded_binary_expression_v1"
+
+
 class ProbeBlocked(ValueError):
-    pass
+    def __init__(self, reason, *, diagnostics=None):
+        super().__init__(reason)
+        self.diagnostics = dict(diagnostics or {})
+
+
+def grammar_sources():
+    """Finite syntax only: all operand pairs and operators are admitted.
+
+    This is a constrained selection experiment, not free-form code generation.
+    No expected operator, operand order, or test result is used to prune it.
+    """
+    return tuple(
+        f"def remainder_numbers(left, right):\n    return {left} {op} {right}"
+        for left in GRAMMAR_OPERANDS
+        for op in GRAMMAR_OPERATORS
+        for right in GRAMMAR_OPERANDS
+    )
+
+
+class TokenGrammar:
+    """Trie of exact tokenizer encodings, with EOS only at a full production."""
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.eos = tokenizer.eos_token_id
+        if type(self.eos) is not int or self.eos < 0:
+            raise ProbeBlocked("grammar requires one valid EOS token")
+        special = set(tokenizer.all_special_ids) | {self.eos}
+        self.transitions = {}
+        self.complete = set()
+        self.sources = set(grammar_sources())
+        encodings = set()
+        for source in sorted(self.sources):
+            ids = tuple(tokenizer.encode(source, add_special_tokens=False))
+            if (not ids or len(ids) + 1 > MAX_NEW_TOKENS
+                    or any(type(i) is not int or i < 0 or i in special for i in ids)
+                    or ids in encodings
+                    or self.decode(ids) != source):
+                raise ProbeBlocked("grammar tokenizer roundtrip or token budget invalid")
+            encodings.add(ids)
+            for index, token in enumerate(ids):
+                self.transitions.setdefault(ids[:index], set()).add(token)
+            self.complete.add(ids)
+        for ids in self.complete:
+            self.transitions.setdefault(ids, set()).add(self.eos)
+
+    def decode(self, ids):
+        return self.tokenizer.decode(list(ids), skip_special_tokens=False,
+                                     clean_up_tokenization_spaces=False)
+
+    def allowed(self, prefix):
+        allowed = self.transitions.get(tuple(prefix))
+        if not allowed:
+            raise ProbeBlocked("grammar prefix invalid", diagnostics={
+                "generated_token_count": len(prefix),
+                "termination_reason": "invalid_prefix",
+            })
+        return sorted(allowed)
+
+    def validate_output(self, tokens):
+        ids = tuple(tokens)
+        termination = ("eos" if ids and ids[-1] == self.eos else
+                       "token_limit" if len(ids) >= MAX_NEW_TOKENS else "other_stop")
+        diagnostic = {"generated_token_count": len(ids),
+                      "termination_reason": termination}
+        if termination != "eos" or ids[:-1] not in self.complete:
+            raise ProbeBlocked("grammar output incomplete or invalid", diagnostics=diagnostic)
+        raw = self.decode(ids[:-1])
+        if raw not in self.sources:
+            raise ProbeBlocked("grammar decoded output invalid", diagnostics=diagnostic)
+        return raw, diagnostic
 
 
 def validate_environment(env):
@@ -42,6 +117,8 @@ def validate_environment(env):
         raise ProbeBlocked("unsupported event")
     if not re.fullmatch(r"[1-9][0-9]*", env.get("GITHUB_RUN_ID", "")):
         raise ProbeBlocked("invalid Actions run ID")
+    if not re.fullmatch(r"[1-9][0-9]*", env.get("GITHUB_RUN_ATTEMPT", "")):
+        raise ProbeBlocked("invalid Actions run attempt")
     return head
 
 
@@ -58,7 +135,12 @@ def normalize_candidate(raw):
     try:
         tree = ast.parse(candidate, mode="exec")
     except (SyntaxError, ValueError, RecursionError) as exc:
-        raise ProbeBlocked("generated Python syntax invalid") from exc
+        # No source, exception message, or parser text in logs.
+        diagnostic = {"syntax_error_type": type(exc).__name__}
+        if isinstance(exc, SyntaxError):
+            diagnostic["syntax_error_line"] = exc.lineno
+            diagnostic["syntax_error_offset"] = exc.offset
+        raise ProbeBlocked("generated Python syntax invalid", diagnostics=diagnostic) from None
     if len(tree.body) != 1 or type(tree.body[0]) is not ast.FunctionDef:
         raise ProbeBlocked("model must produce one function only")
     fn = tree.body[0]
@@ -93,25 +175,43 @@ def run_probe(env, output_dir, inference):
     if (type(observed) is not dict or observed.get("model_revision") != MODEL_REVISION
             or observed.get("model_loaded_and_generated") is not True
             or type(observed.get("generated_token_count")) is not int
-            or observed["generated_token_count"] <= 0):
+            or not 0 < observed["generated_token_count"] <= MAX_NEW_TOKENS
+            or observed.get("termination_reason") != "eos"
+            or observed.get("grammar_scope") != GRAMMAR_SCOPE):
         raise ProbeBlocked("actual inference not observed")
-    code = normalize_candidate(generated)
-    if ast.parse(code).body[0].name != "remainder_numbers":
-        raise ProbeBlocked("wrong task identity")
+    diagnostic = {"generated_token_count": observed["generated_token_count"],
+                  "termination_reason": observed["termination_reason"]}
+    try:
+        code = normalize_candidate(generated)
+        if ast.parse(code).body[0].name != "remainder_numbers":
+            raise ProbeBlocked("wrong task identity")
+        if generated not in grammar_sources():
+            raise ProbeBlocked("generated output outside grammar")
+    except ProbeBlocked as exc:
+        raise ProbeBlocked(str(exc), diagnostics={
+            **diagnostic, **exc.diagnostics,
+        }) from None
     receipt = {
         "proof_scope": "LOCAL_MODEL_GENERATION_STATIC_CHECK_ONLY",
         "task_id": "phase1-remainder-20261201",
-        "recovery_revision": "R1B",
-        "prior_failed_actions_run_id": 46813738227,
+        "recovery_revision": "R1C",
+        "prior_failed_actions_run_id": 46836979896,
+        "prior_failed_actions_run_attempt": 1,
         "repository": REPOSITORY,
         "head_sha": head,
         "actions_run_id": int(env["GITHUB_RUN_ID"]),
+        "actions_run_attempt": int(env["GITHUB_RUN_ATTEMPT"]),
         "model_id": MODEL_ID,
         "model_revision": MODEL_REVISION,
         "prompt_sha256": hashlib.sha256(PROMPT.encode()).hexdigest(),
         "candidate_sha256": hashlib.sha256(code.encode()).hexdigest(),
         "candidate_bytes": len(code.encode()),
         "generated_tokens": observed["generated_token_count"],
+        "termination_reason": observed["termination_reason"],
+        "grammar_scope": GRAMMAR_SCOPE,
+        "grammar_compliance": "PASS",
+        "semantic_ast_check": "PASS",
+        "free_form_problem_solving": "NOT_PROVEN",
         "github_writes": False,
         "pr_created": False,
         "merged": False,
@@ -141,17 +241,26 @@ def local_inference(prompt):
     inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
                                            return_tensors="pt")
     attention_mask = torch.ones_like(inputs)
+    grammar = TokenGrammar(tokenizer)
+    prompt_length = inputs.shape[-1]
+
+    def allowed_tokens(batch_id, input_ids):
+        if batch_id != 0:
+            raise ProbeBlocked("unexpected generation batch")
+        # Ignore every token in the prompt; constrain only the new response.
+        return grammar.allowed(input_ids[prompt_length:].tolist())
+
     with torch.inference_mode():
-        output = model.generate(inputs, attention_mask=attention_mask, do_sample=False, max_new_tokens=96,
-                                pad_token_id=tokenizer.eos_token_id)
-    tokens = output[0][inputs.shape[-1]:]
-    generated = tokenizer.decode(tokens, skip_special_tokens=True)
-    if ast.parse(normalize_candidate(generated)).body[0].name != "remainder_numbers":
-        raise ProbeBlocked("wrong task identity")
+        output = model.generate(inputs, attention_mask=attention_mask, do_sample=False,
+                                max_new_tokens=MAX_NEW_TOKENS,
+                                eos_token_id=grammar.eos, pad_token_id=grammar.eos,
+                                prefix_allowed_tokens_fn=allowed_tokens)
+    generated, diagnostic = grammar.validate_output(output[0][prompt_length:].tolist())
     return generated, {
         "model_revision": MODEL_REVISION,
         "model_loaded_and_generated": True,
-        "generated_token_count": int(tokens.shape[0]),
+        "grammar_scope": GRAMMAR_SCOPE,
+        **diagnostic,
     }
 
 
@@ -162,7 +271,7 @@ def main():
     try:
         receipt = run_probe(os.environ, args.output_dir, local_inference)
     except ProbeBlocked as exc:
-        print(json.dumps({"status": "FAIL_CLOSED", "reason": str(exc)}))
+        print(json.dumps({"status": "FAIL_CLOSED", "reason": str(exc), **exc.diagnostics}))
         return 3
     print("LOCAL_MODEL_CODE_GENERATED=" + json.dumps(receipt, sort_keys=True))
     return 0
